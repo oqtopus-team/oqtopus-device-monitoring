@@ -53,8 +53,8 @@ class MetricKind(StrEnum):
 class CollectionOutcome(Enum):
     """Result classification of one chip_id x metric collection attempt."""
 
-    SUCCESS_WITH_DATA = auto()  # success and at least one raw record returned
-    SUCCESS_EMPTY = auto()  # success and zero raw records (data_count = 0)
+    SUCCESS_WITH_DATA = auto()  # success and at least one valid record remains
+    SUCCESS_EMPTY = auto()  # success and no valid record (empty or all skipped)
     UPSTREAM_FAILURE = auto()  # upstream request failure after all retries
 
 

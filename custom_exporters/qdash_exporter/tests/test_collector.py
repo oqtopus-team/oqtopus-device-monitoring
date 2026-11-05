@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import threading
 from datetime import timedelta
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
+import collector
 from collector import (
     CollectionService,
     compute_window_multiplier,
@@ -16,6 +17,8 @@ from models import CollectionOutcome, UpstreamRequestError
 from tests.conftest import FIXED_NOW, FakeGateway, valid_raw_record, window_of
 
 if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
+
     from config import AppConfig
     from qdash_api import QDashGateway
     from storage import SpoolBuffer, WindowStateStore
@@ -125,6 +128,36 @@ class TestCollectOne:
 
         assert spool.list_pending_filenames() == []
         assert state_store.get_empty_count("chip_001", "t1") == 0
+
+    @pytest.mark.parametrize(
+        ("fetch_result", "expected"),
+        [
+            ([valid_raw_record()], CollectionOutcome.SUCCESS_WITH_DATA),
+            (
+                [valid_raw_record(), valid_raw_record(qid_role="1") | {"value": None}],
+                CollectionOutcome.SUCCESS_WITH_DATA,
+            ),
+            ([valid_raw_record() | {"value": None}], CollectionOutcome.SUCCESS_EMPTY),
+            ([], CollectionOutcome.SUCCESS_EMPTY),
+        ],
+    )
+    def test_collect_outcome_depends_on_valid_records(
+        self,
+        *,
+        app_config: AppConfig,
+        spool: SpoolBuffer,
+        state_store: WindowStateStore,
+        mocker: MockerFixture,
+        fetch_result: list[dict[str, Any]],
+        expected: CollectionOutcome,
+    ) -> None:
+        spy = mocker.spy(collector, "next_empty_count")
+        gateway = FakeGateway(fetch_result=fetch_result)
+        service = _service(app_config, spool, state_store, gateway)
+
+        service._collect_one("chip_001", "t1", FIXED_NOW)
+
+        assert spy.call_args.args[0] is expected
 
     def test_collect_upstream_failure_increments_empty_count(
         self, app_config: AppConfig, spool: SpoolBuffer, state_store: WindowStateStore

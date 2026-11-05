@@ -269,7 +269,9 @@ Collects calibration time-series metrics from QDash using `qdash.client` on a sc
 
 Its scrape path is decoupled from upstream collection: QDash access happens only in the background collector, while `/metrics` serves already buffered data from local spool files.
 
-For resilience against temporary upstream empty/failure responses, it maintains per `chip_id x metric` window expansion state and persists both pending batches and state cache to local persistent storage.
+For resilience against temporary upstream request failures, it maintains per `chip_id x metric` window expansion state and persists both pending batches and state cache to local persistent storage.
+
+It also exposes collection health metrics of the latest collection cycle (successful combinations, and failed combinations by reason and HTTP status) through `/metrics-health` on the same port, scraped by `vmagent` as a separate target.
 
 For detailed specification, see `./custom-exporters/qdash-exporter.md`.
 
@@ -415,6 +417,7 @@ This value should be adjusted based on the operational requirements and performa
 | quel1 control metrics (ICMP ping) by **`quel1-metrics-exporter`**     | 60s             | 15s            |
 | quel1-se control metrics by **`quel1-se-metrics-exporter`**           | 60s             | 15s            |
 | QDash calibration metrics by **`qdash-exporter`**                     | 60s             | 15s            |
+| QDash collection health metrics by **`qdash-exporter`**               | 60s             | 15s            |
 
 #### 3.1.7 Design Considerations
 
@@ -1094,6 +1097,11 @@ Metrics from `qdash-exporter` are generated from QDash time-series records and e
 - `qubit_id`: Present for per-qubit metrics.
 - `coupling_id`: Present for per-coupling metrics.
 
+Collection health metrics from `/metrics-health` use a separate label set:
+
+- `reason`: Failure reason (`http_error`, `invalid_response`, `connection_error`, or `internal_error`). Used only by `qdash_exporter_collection_chip_metrics_failures`.
+- `http_status_code`: HTTP status returned by QDash. Present only when a response was received.
+
 ### 5.4 Cardinality management strategy
 
 To ensure long-term performance and scalability, the following strategies are enforced by `vmagent`'s `relabel_configs` and `metric_relabel_configs`.
@@ -1176,15 +1184,16 @@ Strictly, the temperature values obtained from the controller (`QuEL1-SE`) are n
 
 ### 6.6 QDash calibration metrics
 
-`qdash-exporter` periodically collects QDash calibration metrics in the background, stores them in a local spool buffer, and serves the buffered series via `/metrics` for `vmagent` scraping.
+`qdash-exporter` periodically collects QDash calibration metrics in the background, stores them in a local spool buffer, and serves the buffered series via `/metrics` for `vmagent` scraping. It also serves collection health metrics of the latest collection cycle via `/metrics-health`.
 
 The detailed design and specifications are written in `./custom-exporters/qdash-exporter.md`.
 
 Representative metric families include:
 
-- Qubit metrics: `qdash_qubit_t1`, `qdash_qubit_t2_echo`, `qdash_qubit_t2_star`, `qdash_qubit_frequency`
-- Coupling metrics: `qdash_coupling_zx90_fidelity`, `qdash_coupling_bell_fidelity`, `qdash_coupling_static_zz`
+- Qubit metrics: `qdash_qubit_t1`, `qdash_qubit_t2_echo`, `qdash_qubit_t2_star`, `qdash_qubit_qubit_frequency`
+- Coupling metrics: `qdash_coupling_zx90_gate_fidelity`, `qdash_coupling_bell_state_fidelity`, `qdash_coupling_static_zz_interaction`
 - Optional paired error metrics for qubit series when provided by QDash: `{base_metric}_error`
+- Collection health metrics (`/metrics-health`): `qdash_exporter_collection_chip_metrics_successes`, `qdash_exporter_collection_chip_metrics_failures` (the missing ratio is derived from them in queries)
 
 ---
 

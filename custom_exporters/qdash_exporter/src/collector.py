@@ -187,9 +187,10 @@ class CollectionService:
         else:
             kind = self._config.targets.kind_of(metric)
             records = normalize_records(raw, kind, window)
+            # A response whose records are all skipped is treated as empty data
             outcome = (
                 CollectionOutcome.SUCCESS_WITH_DATA
-                if len(raw) > 0
+                if records
                 else CollectionOutcome.SUCCESS_EMPTY
             )
             logger.debug(

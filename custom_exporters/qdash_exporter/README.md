@@ -9,6 +9,7 @@ A Prometheus exporter that collects per-qubit and per-coupling calibration metri
 - Collected records are written to immutable batch files in the Local Spool File Buffer, which is reused after container restart/recreate.
 - On upstream request failure after retries, the next cycle expands the collection window backward per `chip_id × metric` (configurable limit).
 - Window state is persisted per `chip_id × metric` combination and reused across restarts.
+- Collection health metrics of the latest cycle (successes, and failures by reason and HTTP status) are served on a separate `/metrics-health` endpoint.
 - Timezone-aware logging and Dockerized deployment with compose.
 
 ## Metrics
@@ -23,13 +24,36 @@ Metrics are gauges named from the configured metric set as `qdash_<qubit|couplin
 
 `unit` is `""` when QDash provides none. `null`, non-numeric, `NaN`, `Infinity`, and untimestamped values are skipped.
 
+### Collection health metrics (`/metrics-health`)
+
+Gauges describing the latest completed collection cycle. They are counted per `chip_id × metric` combination and carry no `chip_id` or `metric` label.
+
+- `qdash_exporter_collection_chip_metrics_successes`: combinations whose data was collected.
+- `qdash_exporter_collection_chip_metrics_failures`: combinations that failed, with labels `reason` and `http_status_code`.
+  - `reason`: `http_error`, `invalid_response`, `connection_error`, or `internal_error`.
+  - `http_status_code`: HTTP status returned by QDash (for example, `"401"`, `"503"`); present only when a response was received.
+
+Combinations with no data in the window (no calibration) are counted neither as successes nor as failures. If chip discovery fails, the combinations of the latest successful discovery are counted as failures; if no discovery has succeeded since exporter start, no failure is counted and only the success count `0` is reported.
+
+The missing ratio `failures / (successes + failures)` is not exported; derive it in Grafana or alert rules with the query in the design document (section 3.9.3).
+
+Example:
+
+```text
+qdash_exporter_collection_chip_metrics_successes 37
+qdash_exporter_collection_chip_metrics_failures{reason="http_error",http_status_code="503"} 2
+qdash_exporter_collection_chip_metrics_failures{reason="connection_error"} 1
+```
+
+See [`docs/custom-exporters/qdash-exporter.md`](../../docs/custom-exporters/qdash-exporter.md) section 3.9 for the full specification.
+
 ## Configuration
 
 The exporter loads configuration from `QDASH_EXPORTER_CONFIG_PATH` (default `./config/config.yaml`). See [`config/config.yaml`](config/config.yaml). Any YAML key can be overridden by the corresponding environment variable.
 
 ### Exporter Settings
 
-- `exporter.port`: HTTP port for the metrics endpoint (default 9104).
+- `exporter.port`: HTTP port for the `/metrics` and `/metrics-health` endpoints (default 9104).
 - `exporter.timezone`: IANA timezone for logging (default "UTC").
 
 ### Collection Settings
@@ -89,8 +113,30 @@ Batch files are deleted only after a `/metrics` response that includes their sam
 `vmagent` scrapes `/metrics` (HTTP GET, no auth), which returns only pending buffered samples in Prometheus Text Exposition Format and never triggers a QDash request.
 
 - `200 OK`: at least one buffered sample is deliverable.
-- `503 Service Unavailable`: no deliverable buffered sample (treat repeated 503 as a data-freshness alert).
+- `503 Service Unavailable`: no deliverable buffered sample. This is the normal state between collection cycles, so do not alert on it alone; use the health metrics on `/metrics-health` for data-freshness monitoring and `up` of the `/metrics-health` scrape job for liveness.
 - `500 Internal Server Error`: unrecoverable exporter-local pull-path fault (e.g. buffer corruption).
+
+## `/metrics-health` Endpoint
+
+`vmagent` scrapes `/metrics-health` (HTTP GET, no auth) on the same port as a separate scrape target. It returns the collection health metrics of the latest completed cycle in Prometheus Text Exposition Format and never triggers a QDash request.
+
+- `200 OK`: the health snapshot. Before the first collection cycle completes after start, the response contains no samples.
+- `500 Internal Server Error`: unexpected exporter-local fault while rendering the snapshot.
+
+Values are replaced as a whole when each collection cycle completes and carry no timestamp (they are recorded at scrape time). `reason`/`http_status_code` pairs that do not occur in the latest cycle are not reported, even if they appeared earlier.
+
+Example `vmagent` scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: "qdash-exporter"
+    static_configs:
+      - targets: ["<exporter_host>:9104"]
+  - job_name: "qdash-exporter-health"
+    metrics_path: /metrics-health
+    static_configs:
+      - targets: ["<exporter_host>:9104"]
+```
 
 ## Logging
 
@@ -112,7 +158,7 @@ uv sync                       # install dependencies
 uv run python src/main.py     # start exporter
 ```
 
-Metrics are available at `http://localhost:9104/metrics` when `exporter.port` is 9104.
+Metrics are available at `http://localhost:9104/metrics` and health metrics at `http://localhost:9104/metrics-health` when `exporter.port` is 9104.
 
 ## Docker
 
@@ -122,7 +168,7 @@ make up      # run service
 make down    # stop service
 ```
 
-The container exposes port `9104`, mounts config files into `/config`, persists the spool buffer under `/data/qdash-buffer`, and writes logs to the bind-mounted `./logs` directory.
+The container exposes port `9104` (serving both `/metrics` and `/metrics-health`), mounts config files into `/config`, persists the spool buffer under `/data/qdash-buffer`, and writes logs to the bind-mounted `./logs` directory.
 
 ## Formatting, Linting, and Type Checking
 

@@ -252,7 +252,8 @@ def normalize_records(  # noqa: C901
             )
         )
     if skipped:
-        logger.warning(
+        # Partial skips (e.g. null values for some qubits) are expected; log at INFO.
+        logger.info(
             "Skipped %d of %d record(s) during normalization.",
             skipped,
             len(raw_records),

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -303,6 +304,18 @@ class TestNormalizeRecords:
 
         assert len(records) == 1
         assert records[0].error is None
+
+    def test_normalize_partial_skip_is_logged_at_info(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        raw = [valid_raw_record(), valid_raw_record(qid_role="1") | {"value": None}]
+
+        with caplog.at_level(logging.DEBUG, logger="qdash_exporter"):
+            records = normalize_records(raw, MetricKind.QUBIT, DEFAULT_WINDOW)
+
+        assert len(records) == 1
+        summary = [r for r in caplog.records if "during normalization" in r.message]
+        assert [r.levelno for r in summary] == [logging.INFO]
 
     def test_normalize_unit_missing_defaults_to_empty(self) -> None:
         raw = [valid_raw_record(unit=None)]

@@ -9,7 +9,7 @@ This document is intentionally scoped to exporter-related behavior and does not 
 ### 1.1 Key features and design principles
 
 - This exporter is containerized
-- Data source access is performed only by a scheduled background collector, never by the `/metrics` request path
+- Data source access is performed only by a scheduled background collector, never by the `/metrics` or `/metrics-health` request paths
 - QDash access is implemented through `qdash.client.QDashClient`
 - The collector runs every configured interval (default: 1 hour)
 - On exporter startup and all subsequent cycles, chip discovery follows the configured mode; the default is to collect only chips with `activity_status=active`
@@ -20,6 +20,7 @@ This document is intentionally scoped to exporter-related behavior and does not 
 - Window state is persisted in a local file cache per `chip_id × metric` combination and reused across process restarts
 - The `/metrics` endpoint returns only data that already exists in the Local Spool File Buffer
 - Buffered files are deleted only after internal confirmation that `/metrics` response processing completed successfully
+- The `/metrics-health` endpoint exposes exporter-wide results of the latest collection cycle: the numbers of collected and failed chip × metric pairs
 - Even after exporter shutdown, both local spool files and window state are retained on persistent storage and reused after restart
 - Timestamps attached to metrics come from QDash time-series data and are converted to UTC UNIX epoch milliseconds
 
@@ -28,11 +29,11 @@ This document is intentionally scoped to exporter-related behavior and does not 
 - A window is a half-open interval `[from, to)` per `chip_id × metric` combination.
 - Length = `collection.interval_sec × w`, where `w = min(empty_count + 1, max_expand_windows)`.
 - On successful responses with empty data (`data_count = 0`): treat as normal, do not expand the window, and keep the next collection on the base window (`w = 1`).
-- On upstream request failures after all retry attempts are exhausted: `empty_count++` and the next scheduled collection expands the window backward in time.
+- On upstream request failures after all retry attempts are exhausted, including chip discovery failures: `empty_count++` and the next scheduled collection expands the window backward in time.
 - On success (`data_count > 0`): `empty_count` resets to `0`, so the next window returns to `w = 1`.
 - Upon reaching the upper bound, older intervals are discarded and only the latest `max_expand_windows` intervals are considered.
 - Window state is managed independently for each `chip_id × metric` combination and persisted in the file cache.
-- Because expanded windows may overlap previously buffered timestamps, duplicate timestamps are allowed; VictoriaMetrics handles them with last-write-wins semantics.
+- Because expanded windows may overlap previously buffered timestamps, duplicate samples can be delivered. VictoriaMetrics removes them only when deduplication is enabled (see 3.6.1).
 - See section `3.3 Scheduled collection and window expansion` for details.
 
 **Example**:
@@ -59,7 +60,9 @@ flowchart TD
   A4a -->|Yes| A5[Ready to serve /metrics]
 
   B[Scheduler tick] --> B1[Discover chip IDs according to configured discovery mode]
-  B1 --> C[Collect from QDash serially per chip_id x metric]
+  B1 --> B2{Chip discovery result}
+  B2 -->|Success| C[Collect from QDash serially per chip_id x metric]
+  B2 -->|Upstream request failure after retries| Y[Increment empty_count for last known chip_id x metric combinations]
   C --> D{Collection result}
   D -->|Success with data| E[Write immutable batch file]
   D -->|Success with empty data| F[Do not write batch file and keep/reset empty_count to 0]
@@ -67,12 +70,16 @@ flowchart TD
   E --> G[Persist window state cache]
   F --> G
   X --> G
+  Y --> G
+  G --> G1[Update in-memory collection health]
 
   H[vmagent GET /metrics] --> I[Read pending batch files]
   I --> J{Any pending samples?}
   J -->|Yes| K[Return 200 with Prometheus metrics]
   J -->|No| L[Return 503]
   K --> M[Internally confirm response completion and delete served batch files]
+
+  N[vmagent GET /metrics-health] --> O[Return 200 with latest collection health]
 ```
 
 ### 1.4 Scope and constraints
@@ -82,8 +89,9 @@ flowchart TD
 - Scheduled background collection from QDash API for per-qubit and per-coupling calibration metrics
 - Local persistent buffering of collected metrics in JSON format
 - Prometheus metric exposition through `/metrics` endpoint
+- Collection health metrics exposition through `/metrics-health` endpoint
 - Retry logic with configurable retry count for transient upstream failures
-- Window expansion mechanism for handling consecutive empty collections
+- Window expansion mechanism for recovering data after consecutive upstream request failures
 - Per-`chip_id × metric` state management and persistence
 
 **Out of scope:**
@@ -112,23 +120,24 @@ flowchart TD
 **Assumptions:**
 
 - QDash API `/metrics/config` endpoint is available and returns consistent metric catalogs
-- QDash API chip discovery mechanism supports filtering by `activity_status`
+- QDash API can enumerate chips with their `activity_status`; the exporter filters them according to `collection.chip_discovery_mode`
 - Operator is responsible for `qdash.client` configuration (auth, TLS, proxy, timeout settings)
 - Persistent storage is reliable and survives container lifecycle events (stop/start, recreate, node migration)
-- `vmagent` scrapes `/metrics` endpoint on a regular schedule (e.g., once per minute) as configured
+- `vmagent` scrapes `/metrics` and `/metrics-health` endpoints on a regular schedule (e.g., once per minute) as configured
 - Batch files once written to `pending` directory remain readable until deletion
 
 ### 1.6 Non-functional requirements
 
-| Aspect               | Requirement                                                                                                     | Notes                                                                                           |
-| -------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| **Availability**     | Exporter remains operational during upstream QDash failures for at least `max_expand_windows` collection cycles | Window expansion keeps data freshness; `/metrics` returns 503 only when no buffered data exists |
-| **Data retention**   | Buffered data persisted across exporter process restart/recreate cycles                                         | Requires persistent storage; operator must configure backup/archival separately                 |
-| **Latency (scrape)** | `/metrics` response completes within configured `vmagent` timeout (typically 30-60 seconds)                     | Response time is O(batch_count) for file I/O only; no blocking QDash requests                   |
-| **Throughput**       | Handles qubit/coupling metric counts up to 100s of records per collection cycle                                 | Performance depends on file I/O and JSON parsing speed, not QDash request rate                  |
-| **Reliability**      | No data loss during successful `/metrics` response completion to `vmagent`                                      | Exporter-local only; downstream write failures not guaranteed to be replayed                    |
-| **Consistency**      | Window state consistent with pending batch file set                                                             | Validated at startup; atomic updates to window state file using rename                          |
-| **Recoverability**   | Exporter startup fails fast with clear error if local cache is corrupt                                          | Operator required to manually inspect and repair `buffer.dir_path` state                        |
+| Aspect               | Requirement                                                                                                     | Notes                                                                                                                                |
+| -------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| **Availability**     | Exporter remains operational during upstream QDash failures for at least `max_expand_windows` collection cycles | Window expansion keeps data freshness, including when chip discovery fails; `/metrics` returns 503 only when no buffered data exists |
+| **Data retention**   | Buffered data persisted across exporter process restart/recreate cycles                                         | Requires persistent storage; operator must configure backup/archival separately                                                      |
+| **Latency (scrape)** | `/metrics` response completes within configured `vmagent` timeout (typically 30-60 seconds)                     | Response time is O(batch_count) for file I/O only; no blocking QDash requests                                                        |
+| **Throughput**       | Handles qubit/coupling metric counts up to 100s of records per collection cycle                                 | Performance depends on file I/O and JSON parsing speed, not QDash request rate                                                       |
+| **Reliability**      | No data loss during successful `/metrics` response completion to `vmagent`                                      | Exporter-local only; downstream write failures not guaranteed to be replayed                                                         |
+| **Consistency**      | Window state consistent with pending batch file set                                                             | Validated at startup; atomic updates to window state file using rename                                                               |
+| **Recoverability**   | Exporter startup fails fast with clear error if local cache is corrupt                                          | Operator required to manually inspect and repair `buffer.dir_path` state                                                             |
+| **Observability**    | Latest collection result is exposed on `/metrics-health` regardless of `/metrics` data availability             | Held in memory only (see 3.9)                                                                                                        |
 
 ## 2. Architecture
 
@@ -145,6 +154,8 @@ flowchart LR
   buf -->|2. Read persisted pending batch files| exp
   exp -->|3. Prometheus Exposition| vm
   vm -->|4. remote_write| vmcluster
+  vm -->|5. HTTP GET /metrics-health| exp
+  exp -->|6. Collection health exposition| vm
 ```
 
 ### 2.1.1 Independent scheduled pull from QDash
@@ -157,6 +168,7 @@ flowchart LR
   qdash[QDash API Server]
   buf[Local Spool File Buffer]
   state[Window state file cache]
+  health[In-memory collection health]
 
   sched -->|1. Trigger by collection.interval_sec| exp
   exp -->|2. Read current window state| state
@@ -166,6 +178,7 @@ flowchart LR
   qclient -->|6. Normalized records| exp
   exp -->|7. Atomic write to pending batch file| buf
   exp -->|8. Persist updated window state| state
+  exp -->|9. Update latest collection result| health
 ```
 
 This diagram illustrates the data flow for metrics collection and delivery:
@@ -179,6 +192,10 @@ In this flow, `qdash-exporter` returns metrics by reading data that has already 
 - **`qdash-exporter` pull path**:
 
   Upon receiving the request, the exporter reads already-collected batch files from the Local Spool File Buffer and converts them into Prometheus exposition format. The pull path does not call QDash.
+
+- **`vmagent` to `qdash-exporter` (`/metrics-health`)**:
+
+  `vmagent` also scrapes the `/metrics-health` endpoint, which returns the health snapshot of the latest completed collection cycle (see 3.9). This path never calls QDash and never reads or deletes the calibration batch files in the Local Spool File Buffer. In the current version, the snapshot is held in memory; storing it under `buffer.dir_path` in a future version is not excluded (see 3.9.4).
 
 - **`qdash-exporter` scheduled collector**:
 
@@ -199,6 +216,7 @@ In this flow, `qdash-exporter` returns metrics by reading data that has already 
 - On startup, the exporter validates JSON/schema and window field consistency of pending local spool batch files before serving `/metrics`
 - A background scheduler wakes up every `collection.interval_sec`
 - Every collection cycle targets chip IDs according to `collection.chip_discovery_mode`
+- If chip discovery fails after all retry attempts, no time-series request is issued in that cycle and `empty_count` is incremented for each target combination (see 3.3.5)
 - For each targeted `chip_id` and configured `metric`, the exporter computes the current collection window from its per-combination `empty_count` state
 - The exporter uses `qdash.client.QDashClient.get_task_results_timeseries()` to fetch data for that window
 - Requests are executed serially; only one QDash request is in flight at a time
@@ -206,7 +224,8 @@ In this flow, `qdash-exporter` returns metrics by reading data that has already 
 - If the result is successful and empty, no batch file is written and `empty_count` is reset to `0` (normal path)
 - If all retry attempts fail with an upstream request failure, no batch file is written and `empty_count` is incremented for that combination
 - If the result is successful and non-empty, `empty_count` is reset to `0`
-- After each cycle, the exporter persists updated window state to the local file cache
+- After each combination is processed, the exporter persists its window state entry to the local file cache
+- At the end of each cycle, the exporter updates the in-memory collection health (see 3.9.4)
 - `vmagent` scrapes `/metrics`; the exporter first filters pending files by metric inferred from filename and reads only batches for currently enabled metrics
 - Pending batches for metrics removed from current config are retained in local spool and are not returned to `vmagent`
 - After successful `/metrics` response completion, the exporter deletes the served batch files
@@ -319,7 +338,7 @@ Total: 21 metrics.
 
 | Parameter                       | YAML Path                        | Environment Variable             | Description                                                                                                                                                              | Required | Default       |
 | ------------------------------- | -------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------: | ------------- |
-| **Exporter Port**               | `exporter.port`                  | `EXPORTER_PORT`                  | The port on which the exporter will listen for `/metrics` requests.                                                                                                      |    No    | `9104`        |
+| **Exporter Port**               | `exporter.port`                  | `EXPORTER_PORT`                  | The port on which the exporter will listen for `/metrics` and `/metrics-health` requests.                                                                                |    No    | `9104`        |
 | **Exporter Timezone**           | `exporter.timezone`              | `EXPORTER_TIMEZONE`              | The timezone for logging timestamps.                                                                                                                                     |    No    | `UTC`         |
 | **Collection Interval**         | `collection.interval_sec`        | `COLLECTION_INTERVAL_SEC`        | How often the background collector runs.                                                                                                                                 |    No    | `3600`        |
 | **Retry Max Attempts**          | `collection.retry_max_attempts`  | `COLLECTION_RETRY_MAX_ATTEMPTS`  | Maximum retry attempts per QDash request before applying window expansion on the next cycle.                                                                             |    No    | `3`           |
@@ -362,6 +381,8 @@ Chip IDs are discovered dynamically from QDash by the exporter. Every collection
 
 ### 3.2 Behavior from the perspective of `vmagent`
 
+This section describes the `/metrics` endpoint. The `/metrics-health` endpoint is specified in section 3.9.
+
 - Endpoint: `/metrics` (HTTP GET)
 - Response format: Prometheus Text Exposition Format
 - Pull behavior:
@@ -383,23 +404,25 @@ Chip IDs are discovered dynamically from QDash by the exporter. Every collection
 
   - **503 Service Unavailable**:
 
-    Returned when there are no deliverable buffered samples. This includes the case where background collection is failing or returning empty data and the buffer has already been drained.
+    Returned when there are no deliverable buffered samples (for example, between collection cycles after the buffer has been drained, or while collection is failing or returning empty data).
 
-### 3.2.1 Rationale and monitoring guidance for 503
+### 3.2.1 Rationale and monitoring guidance for status codes
 
-This exporter uses `503` as a **data-availability signal** on the pull path, not as a pure process-liveness signal.
+This exporter uses the `/metrics` status code as a **data-availability signal** on the pull path, not as a process-liveness signal.
 
 - `200` means at least one buffered sample is currently deliverable.
 - `503` means the exporter process can still be running, but there is no deliverable buffered sample at scrape time.
 - `500` means an exporter-local pull-path fault (for example, buffer corruption or unreadable metadata).
 
-Operationally, this distinction is important:
+`503` is the normal steady state between collection cycles: collection runs once per `collection.interval_sec`, while `vmagent` scrapes every minute and served batch files are deleted after the first scrape. Therefore `up` of the `/metrics` scrape job is `0` for most scrapes.
 
-- Treat repeated `503` as a **data freshness/data continuity alert**, not necessarily as immediate process down.
-- Treat `500` as an **exporter fault alert** that usually requires operator action.
-- Design alert rules to avoid false positives due to short-term empty windows (for example, require consecutive failures over a time window before paging).
+Operationally:
 
-If strict process health monitoring is required, monitor process/container liveness separately from `/metrics` delivery status.
+- Do not use `up` of the `/metrics` scrape job as a liveness signal, and do not alert on `503` from `/metrics` alone, because it is expected between collection cycles.
+- Use `up` of the `/metrics-health` scrape job as an **exporter liveness signal**. `/metrics-health` returns `200` whenever the exporter can render the collection health (see 3.9.4), so `up=0` means the exporter is unreachable or returned `500`.
+- Treat `500` from `/metrics` as an **exporter fault alert** that usually requires operator action. `vmagent` records both `500` and `503` as `up=0`, so identify `500` from the exporter log (see section 6).
+- Use the metrics on `/metrics-health` (section 3.9) as the **data freshness/data continuity signal**: the missing ratio derived from them (section 3.9.3) for detection, and `qdash_exporter_collection_chip_metrics_failures` for the causes.
+- Because these values change only once per collection cycle, evaluate them over several cycles to avoid false positives (for example, `max_over_time(qdash_exporter_collection_chip_metrics_successes[3h]) == 0 and on() min_over_time((sum(qdash_exporter_collection_chip_metrics_failures) or vector(0))[3h:]) > 0`, which means that in each of the last three cycles no pair succeeded and at least one pair failed, that is, the missing ratio stayed at `1`). `or vector(0)` treats a cycle without failure series (see 3.9.4) as `0` failures, so a cycle without data within the range does not trigger the alert.
 
 ### 3.3 Scheduled collection and window expansion
 
@@ -422,14 +445,16 @@ from_at = now - (config.collection.interval_sec * w)
 to_at = now
 ```
 
+> Note (known limitation): The window always ends at `now` and is computed only from `empty_count`; the persisted `last_window_to` is not used (see 3.4.5). If the exporter is stopped for longer than `collection.interval_sec`, the data between the last collected window and the first window after restart is not fetched. Likewise, a combination with an exporter-local failure keeps its `empty_count` (see 3.3.3), so the window of that cycle is not fetched again. Use the manual backfill procedure (section 5.1) to recover such data.
+
 #### 3.3.3 State update logic
 
 ```python
 if data_count > 0:
     empty_count = 0
 elif success_with_empty:
-  empty_count = 0
-elif retryable_upstream_failure:
+    empty_count = 0
+elif retryable_upstream_failure or chip_discovery_failure:  # see 3.3.5
     empty_count = min(
         empty_count + 1,
         config.collection.max_expand_windows - 1,
@@ -446,6 +471,8 @@ The exporter applies the following sequence for each request:
 3. If all attempts still fail, treat the combination as `retryable_upstream_failure` for window-expansion purposes.
 4. If the response is successful but empty (`data_count = 0`), treat it as normal and keep/reset `empty_count` to `0`.
 5. Only exporter-local fatal conditions outside normal upstream request handling are excluded from window expansion.
+
+The failure reason reported for each case (section 3.9.2) is listed in section 4.3.4.
 
 #### 3.3.4 Example scenario
 
@@ -465,6 +492,19 @@ Assuming `collection.interval_sec=3600`, `collection.max_expand_windows=3`:
 > State update (`empty_count` reset/increment) is applied after the request result is known. For this reason, Collection #5 still uses multiplier `3` even though `empty_count` becomes `0` at the end of that collection.
 
 In this policy, empty successful responses are normal for this exporter and do not trigger expansion by themselves.
+
+#### 3.3.5 Chip discovery failure
+
+When chip discovery fails after all retry attempts (for example, during a full QDash outage or an authentication failure), the exporter cannot issue per-combination requests. To keep window expansion effective in this case, the exporter applies the failure to the target combinations below.
+
+- Target combinations: the chip IDs from the latest successful discovery × the currently enabled metrics
+- If no discovery has succeeded since exporter start, the keys of `window_state.json` whose metric is currently enabled are used instead for window expansion only; these keys may include chips that are no longer active
+- For each target combination, `empty_count` is incremented with the same upper bound as in 3.3.3, and `updated_at` is updated
+- `last_window_from` and `last_window_to` are left unchanged, because no request was issued
+- If a target combination has no window state entry yet, no entry is created
+- Each combination from the latest successful discovery is counted in `qdash_exporter_collection_chip_metrics_failures` with the reason classified from the discovery failure (see 3.9.2), and `qdash_exporter_collection_chip_metrics_successes` is `0`, so the derived missing ratio is `1` (see 3.9.3)
+- Combinations taken from `window_state.json` (no discovery has succeeded since exporter start) are not counted as failures, because they may include chips that are no longer active. In this case no failure series is exposed and only `qdash_exporter_collection_chip_metrics_successes 0` is exposed
+- A failure to fetch the metric catalog (`/metrics/config`) only skips catalog validation and does not affect window state or collection health
 
 ### 3.4 Local spool file buffer specification
 
@@ -539,6 +579,8 @@ Each batch file contains:
 - After internal confirmation, only served batch files are deleted from `pending`
 - Batch files for metrics currently disabled in config are not served and are excluded from the normal delete-after-serve flow
 - This policy does not prove `vmagent` `remote_write` success to downstream storage
+
+> Note (risk): Served batch files are deleted as soon as the exporter finishes the `/metrics` response. If `vmagent` does not ingest the response after that point (for example, a scrape timeout or parse error on the `vmagent` side) or `remote_write` fails later, the deleted samples cannot be obtained from the exporter again. They can be recovered only from QDash by the manual backfill procedure (section 5.1).
 
 #### 3.4.4 Disabled-metric retention policy
 
@@ -633,16 +675,17 @@ The stored `last_window_from` and `last_window_to` fields are informational only
 - Each QDash time-series record is converted into a Prometheus gauge sample
 - `timestamp_ms` is derived from `calibrated_at` in `/task-results/timeseries`
 - `value` uses the numeric `value` field from `/task-results/timeseries`
-- `value_type` must be numeric-compatible; otherwise the record is skipped and logged as warning
+- `value_type` must be numeric-compatible; otherwise the record is skipped
 - `value_type` is not used as a Prometheus label, because it splits one physical metric into multiple series and makes queries harder without meaningful observability gain
 - If `error` exists in a qubit metric sample, the exporter emits a separate gauge sample named `{metric}_error` with the same labels and timestamp as the base metric sample
 - `error` is never stored as a label value (to avoid high cardinality)
 - `description` is optional metadata from QDash and is not emitted as a Prometheus sample value or label
 - `qubit_id` or `coupling_id` is derived from `qid_role` (or equivalent role identifier in the response)
 - `null` values are skipped (no sample emitted)
-- Non-numeric values are skipped and logged as warnings
-- `NaN` and `Infinity` values are skipped and logged as warnings
-- Records without a valid source timestamp are skipped and logged as warnings
+- Non-numeric values are skipped
+- `NaN` and `Infinity` values are skipped
+- Records without a valid source timestamp are skipped
+- Each skipped record is logged at `DEBUG`, and the number of skipped records per `chip_id × metric` combination is logged at `INFO`. Partial skips, such as `null` values for some qubits, are expected and are not treated as warnings
 - No unit conversion is performed; values are stored as-is from QDash
 - The `unit` field from QDash is used as a label value; if absent, the label value is set to `""`
 
@@ -656,6 +699,8 @@ Naming rule:
 - Coupling metrics: `qdash_coupling_<metric_name>`
 
 For qubit metrics, when QDash returns `error`, the exporter also emits a paired metric with suffix `_error` (for example, `qdash_qubit_t1_error`) using the same labels and timestamp.
+
+Exporter self-monitoring metrics served on `/metrics-health` are specified separately in section 3.9.
 
 Current output metrics for the present exporter configuration:
 
@@ -687,7 +732,7 @@ This list is exhaustive for the metrics currently defined by QDash and collected
 
 - Timestamps are taken from the QDash time-series records, not from the scrape time
 - Each timestamp is converted to UTC UNIX epoch in milliseconds before being written to the batch file
-- Duplicate timestamps across overlapping windows are allowed; VictoriaMetrics records them with last-write-wins semantics
+- Duplicate timestamps across overlapping windows are allowed. VictoriaMetrics does not remove duplicate samples by default; to remove them, set the same `-dedup.minScrapeInterval` value on both `vmselect` and `vmstorage`. This flag is not set in the current deployment
 
 ### 3.7 Output label specification
 
@@ -744,9 +789,113 @@ The current label set is intentionally minimal for stable time-series cardinalit
 - Window state (`empty_count` and derived window range) is persisted in the window state file cache
 - A failure in one combination does not prevent the collector from processing the remaining combinations in the same cycle unless the exporter itself becomes unrecoverable
 
+### 3.9 Collection health metrics
+
+The `/metrics-health` endpoint exposes the result of the latest collection cycle, separately from the calibration metrics on `/metrics`. The values count `chip_id × metric` pairs, not qubit or coupling records.
+
+#### 3.9.1 Metric definitions
+
+| Metric                                             | Type  | Labels                       | Description                                                                                                                                               |
+| -------------------------------------------------- | ----- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `qdash_exporter_collection_chip_metrics_successes` | gauge | (none)                       | Number of pairs that had at least one valid record and whose processing, including the batch file write and the window state save, completed successfully |
+| `qdash_exporter_collection_chip_metrics_failures`  | gauge | `reason`, `http_status_code` | Number of failed pairs per failure reason and HTTP status (see 3.9.2)                                                                                     |
+
+The missing ratio is not exposed as a metric. It is derived from these two metrics in queries (see 3.9.3).
+
+A pair whose response is successful but contains no valid record (no calibration in the window, or every record skipped during normalization) is counted in neither `qdash_exporter_collection_chip_metrics_successes` nor `qdash_exporter_collection_chip_metrics_failures`.
+
+If the batch file is written but the window state save fails, the pair is counted as `internal_error`, although its records are still served on `/metrics`. Its `empty_count` stays unchanged, so the next cycle may fetch an overlapping window (see 3.6.1 for duplicate samples).
+
+Success and failure are separate metrics because the Prometheus exporter guidelines say "Do not use one metric with a failed or success label."
+
+`chip_id` and `metric` labels are not attached. These values are intended to detect exporter-side problems such as application stops, network failures, or increased load on the QDash server, not the calibration quality of a chip. In addition, they are recorded at scrape time, while calibration metrics are recorded at `calibrated_at`. The failed pairs can be identified from the logs (see section 6).
+
+#### 3.9.2 Failure reasons
+
+| `reason`           | Condition                                                                                                                       | `http_status_code`                                                          |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `http_error`       | QDash returned an HTTP error status (`4xx` or `5xx`)                                                                            | Received status (for example, `401` or `503`)                               |
+| `invalid_response` | The response payload does not match the expected schema (`QDashValidationError` without an HTTP status)                         | `200` (`qdash.client` validates the payload only after a successful status) |
+| `connection_error` | No response was received (`QDashTransportError` without an HTTP status; for example, connection failure, timeout, or TLS error) | Not attached                                                                |
+| `internal_error`   | Any other failure, such as an exception inside the exporter (normalization, batch file write, or window state save)             | Not attached                                                                |
+
+- The HTTP status (`status_code` of `QDashApiError`) is evaluated first, then the exception class. `qdash.client` raises HTTP `401` as `QDashTransportError`, so the exception class alone is not sufficient.
+- When all retry attempts fail, the reason is derived from the last attempt.
+- `http_status_code` is attached only when a response was received, as in the OpenTelemetry semantic conventions for `http.response.status_code`. If the implementation emits `http_status_code=""` instead, the result is the same, because Prometheus treats an empty label value as an absent label.
+- Aggregate by both labels (`sum by (reason, http_status_code)`). `sum by (http_status_code)` alone merges `connection_error` and `internal_error`.
+- Failure reasons are observability outputs only; retry and window expansion follow section 3.3.3.
+
+#### 3.9.3 Missing ratio
+
+The exporter does not expose the missing ratio. Grafana panels and alert rules derive it from the two metrics in 3.9.1:
+
+```text
+missing_ratio = failures / (successes + failures)
+```
+
+```promql
+(sum(qdash_exporter_collection_chip_metrics_failures) or vector(0))
+/
+clamp_min(
+  sum(qdash_exporter_collection_chip_metrics_successes)
+  + (sum(qdash_exporter_collection_chip_metrics_failures) or vector(0)),
+  1
+)
+```
+
+- Pairs without data are excluded from both the numerator and the denominator, so chips and metrics that are not being calibrated do not affect the ratio.
+- When no pair has data and no pair has failed (no calibration in the window, or no chip discovered), the ratio is `0`. `clamp_min(..., 1)` gives this result; it does not change the result when the denominator is `1` or more.
+- When no pair fails in the latest cycle, no failure series is exposed (see 3.9.4), and `sum(qdash_exporter_collection_chip_metrics_failures)` returns no data instead of `0`. `or vector(0)` replaces this no-data result with `0`, so that the ratio of a healthy cycle is `0` instead of no data.
+- When chip discovery fails, `qdash_exporter_collection_chip_metrics_successes` is `0` and the pairs of the latest successful discovery are counted as failures, so the ratio is `1` (see 3.3.5).
+- When chip discovery fails and no discovery has succeeded since exporter start, no failure is counted, so the ratio is `0`, the same as a cycle without data. This case is identified from the logs (see section 6).
+- The query returns no data before the first cycle ends after exporter start, because no series is exposed yet (see 3.9.4).
+
+#### 3.9.4 Update and endpoint behavior
+
+- All values are recalculated together at the end of each cycle, including a cycle in which chip discovery fails. While a cycle is running, the values of the previous cycle are exposed.
+- Only the `reason`/`http_status_code` combinations that failed in the latest cycle are exposed. For example, if `http_error`/`503` occurred in the previous cycle but not in the latest cycle, its series is not exposed: it is neither exposed as `0` nor kept at the previous value.
+- In the current version, values are held in memory only. After exporter restart, no series are exposed until the first cycle ends, so that a result from before the restart is never reported as a current one.
+- A future version may store data for collection health under `buffer.dir_path`. Storing the pairs of the latest successful chip discovery would allow chip discovery failures right after restart to be counted (see 3.3.5). If the values themselves are stored and exposed after restart, the end time of the cycle that produced them must also be exposed, because samples have no timestamps and would otherwise be recorded as current.
+- Samples have no explicit timestamps, so the scrape time is used.
+- `/metrics-health` (HTTP GET) returns `200` in Prometheus Text Exposition Format, with an empty body before the first cycle ends. It returns `500` only when an unexpected exporter-local failure prevents rendering.
+- `/metrics-health` neither reads nor deletes spool files and never calls QDash. It is served independently of whether `/metrics` has deliverable samples.
+
+#### 3.9.5 Example
+
+Assumptions: `collection.interval_sec=3600`, and QDash returns two chips, `A` and `B`. The target metrics are `t1`, `t2_echo`, and `average_readout_fidelity` (6 pairs). `HELP` and `TYPE` lines are omitted.
+
+| Cycle | Event                                                                                                                                      | Collected | Failures                                     | Missing ratio (derived, see 3.9.3) |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------: | -------------------------------------------- | ---------------------------------: |
+| 10:00 | 3 pairs have data, and 3 pairs have none                                                                                                   |       `3` | (none)                                       |                        `0 / 3 = 0` |
+| 11:00 | No calibration since 10:00, so no pair has data (normal state)                                                                             |       `0` | (none)                                       |                                `0` |
+| 12:00 | 3 pairs have data, and 1 pair has none. `B`/`t2_echo` times out and `B`/`average_readout_fidelity` receives `503` on all attempts          |       `3` | `connection_error`: 1, `http_error`/`503`: 1 |                      `2 / 5 = 0.4` |
+| 13:00 | The two failed pairs succeed with the expanded window `[11:00, 13:00)` (`w = 2`) and recover the 12:00 data. The other pairs have no data  |       `2` | (none)                                       |                        `0 / 2 = 0` |
+| 14:00 | Chip discovery fails because the connection is refused. The 6 pairs of the latest successful discovery are counted as failures (see 3.3.5) |       `0` | `connection_error`: 6                        |                                `1` |
+
+At 15:00, after QDash recovers, every pair uses `[13:00, 15:00)` (`w = 2`) and recovers the data of the 14:00 window.
+
+Returned by `/metrics-health` after the 12:00 cycle ends:
+
+```text
+qdash_exporter_collection_chip_metrics_successes 3
+qdash_exporter_collection_chip_metrics_failures{reason="connection_error"} 1
+qdash_exporter_collection_chip_metrics_failures{reason="http_error",http_status_code="503"} 1
+```
+
+Returned after the 14:00 cycle ends:
+
+```text
+qdash_exporter_collection_chip_metrics_successes 0
+qdash_exporter_collection_chip_metrics_failures{reason="connection_error"} 6
+```
+
+If the exporter restarts during the outage, the keys of `window_state.json` are used for window expansion only (see 3.3.5). No pair is counted as a failure, so no `qdash_exporter_collection_chip_metrics_failures` series is exposed, while `qdash_exporter_collection_chip_metrics_successes 0` is exposed.
+
 ## 4. External interface
 
 ### 4.1 Access from `vmagent`
+
+**Calibration metrics (`/metrics`):**
 
 - URL: `http://<exporter_host>:<port>/metrics`
 - HTTP method: GET
@@ -754,10 +903,19 @@ The current label set is intentionally minimal for stable time-series cardinalit
 - Timeout: set by `vmagent`
 - Behavior: returns only pending buffered metrics and never triggers outbound QDash communication
 
+**Collection health metrics (`/metrics-health`):**
+
+- URL: `http://<exporter_host>:<port>/metrics-health`
+- HTTP method: GET
+- Authorization: None
+- Timeout: set by `vmagent`
+- Behavior: returns the latest collection health from memory (see 3.9); never reads or deletes spool files and never triggers outbound QDash communication
+- `vmagent` requires a scrape job for this path that is separate from the `/metrics` job (for example, `metrics_path: /metrics-health`)
+
 ### 4.2 Internal confirmation and deletion behavior
 
 - The exporter has no external acknowledgement endpoint
-- After `/metrics` returns `200`, the exporter performs internal completion checks and deletes the served batch files
+- After `/metrics` returns `200`, the exporter performs internal completion checks and deletes the served batch files (no file is deleted when `503` is returned)
 - Deletion is local to the exporter and based on exporter-side observation only
 - This behavior is a best-effort policy and does not verify downstream `remote_write` completion
 
@@ -809,17 +967,19 @@ Operational note:
   - `qubit_id` or `coupling_id` <- `qid_role`
   - if `error` exists for a qubit metric: emit `{metric}_error` with the same labels and `timestamp_ms`
 - Validation:
-  - Missing/invalid `calibrated_at` -> skip record and log warning
-  - Non-numeric `value` or non-numeric-compatible `value_type` -> skip record and log warning
-  - Non-numeric `error` -> skip only `{metric}_error` sample and log warning
+  - Missing/invalid `calibrated_at` -> skip record
+  - Non-numeric `value` or non-numeric-compatible `value_type` -> skip record
+  - Non-numeric `error` -> skip only `{metric}_error` sample
 
 #### 4.3.4 Error handling
 
-| Error Type from `qdash.client`                                                                                                           | Retry                                       | Collector Behavior                            | Effect on `/metrics`                                    |
-| ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- | --------------------------------------------- | ------------------------------------------------------- |
-| Successful response with data                                                                                                            | -                                           | Normalize data and write batch file           | Buffered data becomes visible on next scrape            |
-| Successful response with empty data                                                                                                      | No immediate retry                          | No batch file; reset `empty_count` to `0`     | Existing buffered data is still served; otherwise `503` |
-| Any upstream request failure from `qdash.client` (including timeout, `408`, `429`, `5xx`, auth/validation/not-found, or network failure) | Retry up to `collection.retry_max_attempts` | If all attempts fail, increment `empty_count` | Existing buffered data is still served; otherwise `503` |
+| Error Type from `qdash.client`                                                                                                           | Collection health (see 3.9)                                                                                                                   | Retry                                       | Collector Behavior                                                                                                                  | Effect on `/metrics`                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| Successful response with at least one valid record after normalization                                                                   | Counted in `qdash_exporter_collection_chip_metrics_successes`; counted as `internal_error` if the batch file write or window state save fails | -                                           | Normalize data and write batch file                                                                                                 | Buffered data becomes visible on next scrape            |
+| Successful response without a valid record (see 3.9.1)                                                                                   | Not counted                                                                                                                                   | No immediate retry                          | No batch file; reset `empty_count` to `0`                                                                                           | Existing buffered data is still served; otherwise `503` |
+| Any upstream request failure from `qdash.client` (including timeout, `408`, `429`, `5xx`, auth/validation/not-found, or network failure) | `http_error`, `invalid_response`, or `connection_error`                                                                                       | Retry up to `collection.retry_max_attempts` | If all attempts fail, increment `empty_count`                                                                                       | Existing buffered data is still served; otherwise `503` |
+| Chip discovery failure (any upstream request failure above)                                                                              | Classified as above, for each pair of the latest successful discovery (see 3.3.5)                                                             | Retry up to `collection.retry_max_attempts` | If all attempts fail, issue no time-series request in the cycle and increment `empty_count` for the target combinations (see 3.3.5) | Existing buffered data is still served; otherwise `503` |
+| Exporter-local failure while processing a combination (not a `qdash.client` error)                                                       | `internal_error`                                                                                                                              | No retry                                    | Keep `empty_count` unchanged and continue with the remaining combinations                                                           | Existing buffered data is still served; otherwise `503` |
 
 Every error must be logged for debugging.
 
@@ -841,15 +1001,15 @@ All values returned from QDash are validated before conversion to Prometheus met
 **Value validation:**
 
 - `null` values are skipped (no sample emitted)
-- Non-numeric values are skipped and logged as warnings
-- `NaN` and `Infinity` values are skipped and logged as warnings
-- Records with missing or invalid timestamps are skipped and logged as warnings
+- Non-numeric values are skipped
+- `NaN` and `Infinity` values are skipped
+- Records with missing or invalid timestamps are skipped
 
 **Invalid data handling:**
 
 - Invalid entries are skipped; valid entries in the same response are still processed
 - If all entries are invalid or empty, no batch file is emitted for that `chip_id × metric` combination
-- Log all invalid entries for debugging
+- Log all invalid entries for debugging (see 3.5 for log levels)
 
 ## 5. Operator procedures
 
@@ -859,8 +1019,9 @@ When the background collector fails to fetch data from QDash for an extended per
 
 #### 5.1.1 When to use this procedure
 
-- The exporter has been returning `503` for an unacceptable duration and buffered data has been drained
+- The missing ratio derived from the collection health metrics (see 3.9.3) has stayed above `0` for an unacceptable duration and buffered data has been drained
 - QDash upstream was unavailable during a time window and the automatic window expansion (`max_expand_windows`) was insufficient to recover the data
+- The exporter was stopped for longer than `collection.interval_sec`, or served samples were not ingested by `vmagent` (see 3.3.2 and 3.4.3)
 - Historical calibration data needs to be retroactively injected into the metrics pipeline
 
 #### 5.1.2 Procedure
@@ -933,3 +1094,7 @@ The exporter must log at least the following events:
 - Batch-file creation and deletion
 - Pull-path failures such as unreadable or corrupt buffer files
 - Upstream request failures from `qdash.client` and retry outcomes
+- Collection result per `chip_id × metric` (with data, no data, or failure with its `reason` and HTTP status), because `/metrics-health` does not identify the failed pairs
+- Values of the collection health metrics at the end of each cycle
+- Number of records skipped during normalization per `chip_id × metric` (`INFO`; each skipped record at `DEBUG`)
+- Chip discovery failures and the number of combinations whose `empty_count` was incremented
