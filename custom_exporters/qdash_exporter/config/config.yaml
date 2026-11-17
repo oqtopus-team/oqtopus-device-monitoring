@@ -13,7 +13,7 @@ collection:
 
 # Local durable buffer
 buffer:
-  dir_path: "./data/qdash-buffer"
+  dir_path: "/data/qdash-buffer"
 
 # qdash.client connection/authentication settings.
 # Leave this section unchanged and commented out when running qdash_exporter in a Docker container.

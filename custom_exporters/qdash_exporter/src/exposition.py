@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from http.server import BaseHTTPRequestHandler
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.core import GaugeMetricFamily
@@ -14,24 +14,37 @@ from models import (
     InternalServerError,
     MetricKind,
     ServiceUnavailableError,
+    format_utc,
     infer_metric_from_filename,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from datetime import datetime
 
     from config import TargetsConfig
-    from storage import SpoolBuffer
+    from models import CollectionHealth
+    from storage import HealthStore, SpoolBuffer
+
+_SUCCESSES_METRIC: Final = "qdash_exporter_collection_chip_metrics_successes"
+_FAILURES_METRIC: Final = "qdash_exporter_collection_chip_metrics_failures"
 
 logger = logging.getLogger(f"qdash_exporter.{__name__}")
 
 
 class PullService:
-    """A service that builds Prometheus exposition responses from pending batches."""
+    """A service that builds Prometheus exposition responses for vmagent.
 
-    def __init__(self, spool: SpoolBuffer, targets: TargetsConfig) -> None:
+    /metrics is built from pending batches and /metrics-health from the latest
+    collection health.
+    """
+
+    def __init__(
+        self, spool: SpoolBuffer, targets: TargetsConfig, health: HealthStore
+    ) -> None:
         self._spool = spool
         self._targets = targets
+        self._health = health
 
     def build_response(self) -> tuple[bytes, list[str], int]:
         """Construct a Prometheus exposition response from pending batches.
@@ -85,6 +98,20 @@ class PullService:
 
         """
         self._spool.delete_pending(filenames)
+
+    def build_health_response(self) -> tuple[bytes, datetime | None]:
+        """Construct the /metrics-health response from the latest collection health.
+
+        Returns:
+            A tuple of the response body (bytes; empty until the first cycle
+            completes) and the time the served health was published (None
+            until then).
+
+        """
+        # Read once so that one response never mixes two cycles
+        health = self._health.latest()
+        body = build_health_body(health)
+        return body, None if health is None else health.published_at
 
 
 class _StaticCollector:
@@ -188,14 +215,54 @@ def _build_families(
     return families
 
 
+def build_health_body(health: CollectionHealth | None) -> bytes:
+    """Render the latest collection health in the Prometheus text exposition format.
+
+    Args:
+        health: The collection health of the latest completed cycle, or None
+            until the first cycle completes.
+
+    Returns:
+        The response body without sample timestamps, or an empty body when
+        health is None.
+
+    """
+    if health is None:
+        return b""  # no cycle has completed since start
+    # no timestamp: vmagent records the scrape time
+    lines = [
+        (
+            f"# HELP {_SUCCESSES_METRIC} Number of chip_id x metric combinations "
+            "collected with data in the latest collection cycle"
+        ),
+        f"# TYPE {_SUCCESSES_METRIC} gauge",
+        f"{_SUCCESSES_METRIC} {health.successes}",
+        (
+            f"# HELP {_FAILURES_METRIC} Number of chip_id x metric combinations "
+            "that failed in the latest collection cycle"
+        ),
+        f"# TYPE {_FAILURES_METRIC} gauge",
+    ]
+    for item in health.failures:
+        # label values are enum members and integers, so no escaping is needed
+        labels = f'reason="{item.failure.reason.value}"'
+        if item.failure.http_status_code is not None:
+            labels += f',http_status_code="{item.failure.http_status_code}"'
+        lines.append(f"{_FAILURES_METRIC}{{{labels}}} {item.count}")
+    return "".join(f"{line}\n" for line in lines).encode("utf-8")
+
+
 class MetricsRequestHandler(BaseHTTPRequestHandler):
-    """HTTP request handler for the /metrics endpoint."""
+    """HTTP request handler for the /metrics and /metrics-health endpoints."""
 
     pull_service: ClassVar[PullService]
 
     def do_GET(self) -> None:
-        """Handle GET requests to /metrics."""
+        """Handle GET requests to /metrics and /metrics-health."""
         self._detail: str | None = None
+        if self.path == "/metrics-health":
+            self._serve_health()
+            return
         if self.path != "/metrics":
             self.send_response(404)
             self.end_headers()
@@ -220,6 +287,24 @@ class MetricsRequestHandler(BaseHTTPRequestHandler):
             return
         self.pull_service.confirm_served(served)
 
+    def _serve_health(self) -> None:
+        try:
+            body, published_at = self.pull_service.build_health_response()
+        except Exception:
+            logger.exception(
+                "Unexpected error while building /metrics-health response."
+            )
+            self._send_plain_text(500, "internal server error")
+            return
+
+        # Shows in the access log how old the served result is
+        self._detail = (
+            "no collection health yet"
+            if published_at is None
+            else f"served collection health published at {format_utc(published_at)}"
+        )
+        self._write_response(body)
+
     def _write_response(self, body: bytes) -> bool:
         try:
             self.send_response(200)
@@ -232,7 +317,7 @@ class MetricsRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             self.wfile.flush()
         except OSError:
-            logger.exception("Response write failed; keeping batch.")
+            logger.exception("Response write failed for %s.", self.path)
             return False
         return True
 

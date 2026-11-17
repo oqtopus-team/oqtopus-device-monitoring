@@ -3,10 +3,19 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from prometheus_client.parser import text_string_to_metric_families
 
-from exposition import PullService
-from models import InternalServerError, ServiceUnavailableError
-from tests.conftest import make_batch, make_record
+from exposition import PullService, build_health_body
+from models import (
+    CollectionFailure,
+    CollectionHealth,
+    FailureCount,
+    FailureReason,
+    InternalServerError,
+    ServiceUnavailableError,
+)
+from storage import HealthStore
+from tests.conftest import FIXED_NOW, make_batch, make_record
 
 if TYPE_CHECKING:
     from config import AppConfig
@@ -17,7 +26,7 @@ CORRUPT_T1_NAME = "20260611T010000Z-chip_001-t1_9.json"
 
 
 def _service(app_config: AppConfig, spool: SpoolBuffer) -> PullService:
-    return PullService(spool, app_config.targets)
+    return PullService(spool, app_config.targets, HealthStore())
 
 
 class TestBuildResponse:
@@ -113,3 +122,44 @@ class TestConfirmServed:
 
         remaining = spool.list_pending_filenames()
         assert remaining == [kept]
+
+
+class TestBuildHealthResponse:
+    """Test suite for PullService.build_health_response method."""
+
+    def test_build_health_response_before_first_cycle_returns_empty_body(
+        self, app_config: AppConfig, spool: SpoolBuffer
+    ) -> None:
+        result = _service(app_config, spool).build_health_response()
+
+        assert result == (b"", None)
+
+
+class TestBuildHealthBody:
+    """Test suite for build_health_body function."""
+
+    def test_build_health_body_renders_samples_without_timestamp(self) -> None:
+        health = CollectionHealth(
+            published_at=FIXED_NOW,
+            successes=37,
+            failures=(
+                FailureCount(
+                    CollectionFailure(FailureReason.CONNECTION_ERROR, None), 1
+                ),
+                FailureCount(CollectionFailure(FailureReason.HTTP_ERROR, 503), 2),
+            ),
+        )
+
+        text = build_health_body(health).decode("utf-8")
+        lines = text.splitlines()
+
+        assert "qdash_exporter_collection_chip_metrics_successes 37" in lines
+        assert (
+            'qdash_exporter_collection_chip_metrics_failures{reason="connection_error"} 1'
+            in lines
+        )
+        assert (
+            "qdash_exporter_collection_chip_metrics_failures"
+            '{reason="http_error",http_status_code="503"} 2'
+        ) in lines
+        assert len(list(text_string_to_metric_families(text))) == 2

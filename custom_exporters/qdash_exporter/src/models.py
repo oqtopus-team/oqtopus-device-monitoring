@@ -34,6 +34,10 @@ class BatchValidationError(QdashExporterError):
 class UpstreamRequestError(QdashExporterError):
     """Any failure raised while calling QDash through qdash.client."""
 
+    def __init__(self, message: str, *, failure: CollectionFailure) -> None:
+        super().__init__(message)
+        self.failure = failure
+
 
 class InternalServerError(QdashExporterError):
     """Exporter-local pull-path fault. Mapped to HTTP 500."""
@@ -56,6 +60,15 @@ class CollectionOutcome(Enum):
     SUCCESS_WITH_DATA = auto()  # success and at least one valid record remains
     SUCCESS_EMPTY = auto()  # success and no valid record (empty or all skipped)
     UPSTREAM_FAILURE = auto()  # upstream request failure after all retries
+
+
+class FailureReason(StrEnum):
+    """Value of the reason label of qdash_exporter_collection_chip_metrics_failures."""
+
+    HTTP_ERROR = "http_error"
+    INVALID_RESPONSE = "invalid_response"
+    CONNECTION_ERROR = "connection_error"
+    INTERNAL_ERROR = "internal_error"
 
 
 def format_utc(dt: datetime) -> str:
@@ -325,6 +338,31 @@ class Batch:
             metric=metric,
             records=records,
         )
+
+
+@dataclass(frozen=True)
+class CollectionFailure:
+    """Label set of the failures metric for one failed combination."""
+
+    reason: FailureReason
+    http_status_code: int | None  # None when no response was received
+
+
+@dataclass(frozen=True)
+class FailureCount:
+    """Number of failed combinations with one label set in one cycle."""
+
+    failure: CollectionFailure
+    count: int
+
+
+@dataclass(frozen=True)
+class CollectionHealth:
+    """Collection result of the latest completed cycle, served on /metrics-health."""
+
+    published_at: datetime  # when HealthStore was replaced; not a sample timestamp
+    successes: int
+    failures: tuple[FailureCount, ...]  # only label sets that occurred in the cycle
 
 
 @dataclass

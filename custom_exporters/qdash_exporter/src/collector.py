@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import Counter
 from datetime import UTC, datetime, timedelta
+from itertools import starmap
 from typing import TYPE_CHECKING, Any
 
 from models import (
     Batch,
+    CollectionFailure,
+    CollectionHealth,
     CollectionOutcome,
+    FailureCount,
+    FailureReason,
     UpstreamRequestError,
     Window,
     format_utc,
@@ -19,7 +25,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from config import AppConfig
-    from storage import SpoolBuffer, WindowStateStore
+    from storage import HealthStore, SpoolBuffer, WindowStateStore
 
 # Successful collection outcomes
 _SUCCESS_OUTCOMES = frozenset({
@@ -68,19 +74,23 @@ def next_empty_count(
 class CollectionService:
     """Execute one collection cycle and manage window state updates."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         config: AppConfig,
         gateway: QDashGateway,
         spool: SpoolBuffer,
         state: WindowStateStore,
+        health: HealthStore,
+        *,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._config = config
         self._gateway = gateway
         self._spool = spool
         self._state = state
+        self._health = health
         self._clock = clock
+        self._last_chip_ids: list[str] | None = None  # None until a discovery succeeds
 
     def run_cycle(self) -> None:
         """Run one collection cycle, updating the spool and window state."""
@@ -90,45 +100,67 @@ class CollectionService:
         # Check the metric catalog against configured metrics
         self._check_metric_catalog()
 
+        metrics = [
+            *self._config.targets.qubit_metrics,
+            *self._config.targets.coupling_metrics,
+        ]
+
         # Discover chip IDs with retry logic
         try:
             chip_ids = self._discover_chip_ids_with_retry()
-        except UpstreamRequestError:
+        except UpstreamRequestError as exc:
             logger.exception(
                 "Chip discovery failed after all retries; skipping this cycle."
             )
+            self._handle_discovery_failure(exc.failure, metrics, cycle_now)
             return
+        self._last_chip_ids = chip_ids
         logger.info(
             "Discovered %d chip(s) using chip_discovery_mode=%r.",
             len(chip_ids),
             self._config.collection.chip_discovery_mode,
         )
 
-        metrics = [
-            *self._config.targets.qubit_metrics,
-            *self._config.targets.coupling_metrics,
-        ]
-
         # Run collection for each (chip_id x metric) combination
         combinations = 0
-        batches_written = 0
+        successes = 0
         states_saved = 0
-        failures = 0
+        # Counted locally and published once, so the HTTP thread never sees a partial
+        failures: Counter[CollectionFailure] = Counter()
         for chip_id in chip_ids:
             for metric in metrics:
                 combinations += 1
+                result: bool | CollectionFailure
                 try:
-                    if self._collect_one(chip_id, metric, cycle_now):
-                        batches_written += 1
+                    result = self._collect_one(chip_id, metric, cycle_now)
                     states_saved += 1
                 except Exception:
                     # Catch any unexpected exception to avoid killing the cycle loop.
-                    failures += 1
                     logger.exception(
                         "Unexpected error on chip_id=%r metric=%r; state unchanged.",
                         chip_id,
                         metric,
                     )
+                    result = CollectionFailure(FailureReason.INTERNAL_ERROR, None)
+                # A CollectionFailure is truthy, so it must be checked before the bool
+                if isinstance(result, CollectionFailure):
+                    failures[result] += 1
+                    status = result.http_status_code
+                    summary = (
+                        f"failure reason={result.reason} "
+                        f"http_status_code={'none' if status is None else status}"
+                    )
+                elif result:
+                    successes += 1
+                    summary = "with data"
+                else:
+                    summary = "no data"
+                logger.info(
+                    "Combination result chip_id=%r metric=%r: %s.",
+                    chip_id,
+                    metric,
+                    summary,
+                )
 
         logger.info(
             "Window state cache saved: %d entr(ies) updated this cycle, %d total.",
@@ -138,11 +170,14 @@ class CollectionService:
         logger.info(
             "Cycle finished: %d combination(s), %d batch(es) written, %d failure(s).",
             combinations,
-            batches_written,
-            failures,
+            successes,
+            failures.total(),
         )
+        self._publish_health(successes, failures)
 
-    def _collect_one(self, chip_id: str, metric: str, now: datetime) -> bool:
+    def _collect_one(
+        self, chip_id: str, metric: str, now: datetime
+    ) -> bool | CollectionFailure:
         """Collect one (chip_id x metric) combination, updating spool and window state.
 
         Args:
@@ -151,7 +186,9 @@ class CollectionService:
             now: The current datetime (UTC).
 
         Returns:
-            True if a batch was written to the spool, False otherwise.
+            True if a batch was written to the spool, False if there were no
+            valid records, or the failure of the last attempt if all fetch
+            attempts failed.
 
         """
         max_expand_windows = self._config.collection.max_expand_windows
@@ -175,15 +212,17 @@ class CollectionService:
 
         # Fetch the timeseries records with retry logic
         wrote_batch = False
+        failure: CollectionFailure | None = None
         try:
             raw = self._fetch_with_retry(chip_id, metric, window)
-        except UpstreamRequestError:
+        except UpstreamRequestError as exc:
             logger.exception(
                 "All fetch attempts failed for chip_id=%r metric=%r.",
                 chip_id,
                 metric,
             )
             outcome = CollectionOutcome.UPSTREAM_FAILURE
+            failure = exc.failure
         else:
             kind = self._config.targets.kind_of(metric)
             records = normalize_records(raw, kind, window)
@@ -221,7 +260,91 @@ class CollectionService:
             next_empty_count(outcome, current, max_expand_windows),
             now,
         )
-        return wrote_batch
+        return wrote_batch if failure is None else failure
+
+    def _handle_discovery_failure(
+        self, failure: CollectionFailure, metrics: list[str], now: datetime
+    ) -> None:
+        """Handle the targets of a failed chip discovery as if their fetches had failed.
+
+        Args:
+            failure: The failure of the last chip discovery attempt.
+            metrics: The enabled metrics of this cycle.
+            now: The current datetime (UTC).
+
+        """
+        failures: Counter[CollectionFailure]
+        if self._last_chip_ids is not None:
+            targets = [
+                (chip_id, metric)
+                for chip_id in self._last_chip_ids
+                for metric in metrics
+            ]
+            source = "last discovery"
+            # One per target; empty when the last discovery found no chips
+            failures = Counter([failure] * len(targets))
+        else:
+            targets = self._state.combinations_for_metrics(metrics)
+            source = "window state"
+            # The window state may hold chips no longer active (spec 3.3.5)
+            failures = Counter()
+
+        # Same rule as a failed fetch, so the next window covers this skipped cycle
+        max_expand_windows = self._config.collection.max_expand_windows
+        updates = {
+            (chip_id, metric): next_empty_count(
+                CollectionOutcome.UPSTREAM_FAILURE,
+                self._state.get_empty_count(chip_id, metric),
+                max_expand_windows,
+            )
+            for chip_id, metric in targets
+        }
+        # Unlike save_entry, keeps last_window_* and creates no missing entry
+        try:
+            updated = self._state.update_empty_counts(updates, now)
+        except OSError:
+            logger.exception(
+                "Failed to persist window state after chip discovery failure; "
+                "empty_count unchanged."
+            )
+            updated = 0
+        logger.info(
+            "Chip discovery failure: treated as upstream failure; incremented "
+            "empty_count for %d combination(s) (targets from %s).",
+            updated,
+            source,
+        )
+        self._publish_health(0, failures)
+
+    def _publish_health(
+        self, successes: int, failures: Counter[CollectionFailure]
+    ) -> None:
+        """Replace the collection health served on /metrics-health with this cycle's.
+
+        Args:
+            successes: The number of combinations collected with data.
+            failures: The number of failed combinations for each label set.
+
+        """
+        health = CollectionHealth(
+            # Publish time, not cycle start: from here on /metrics-health serves it
+            published_at=self._clock(),
+            successes=successes,
+            failures=tuple(starmap(FailureCount, failures.items())),
+        )
+        self._health.publish(health)
+        breakdown = ", ".join(
+            f"{item.failure.reason}={item.count}"
+            if item.failure.http_status_code is None
+            else f"{item.failure.reason}/{item.failure.http_status_code}={item.count}"
+            for item in health.failures
+        )
+        logger.info(
+            "Collection health: successes=%d failures=%d%s.",
+            successes,
+            failures.total(),
+            f" ({breakdown})" if breakdown else "",
+        )
 
     def _fetch_with_retry(
         self, chip_id: str, metric: str, window: Window

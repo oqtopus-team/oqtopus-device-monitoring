@@ -17,7 +17,7 @@ from collector import CollectionService, run_collection_loop
 from config import load_config
 from exposition import MetricsRequestHandler, PullService
 from qdash_api import QDashGateway
-from storage import SpoolBuffer, WindowStateStore
+from storage import HealthStore, SpoolBuffer, WindowStateStore
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -146,7 +146,8 @@ def main() -> None:
         raise
 
     # Start the collection service in a separate thread
-    service = CollectionService(config, gateway, spool, state)
+    health = HealthStore()
+    service = CollectionService(config, gateway, spool, state, health)
     stop_event = threading.Event()
     collector_thread = threading.Thread(
         target=run_collection_loop,
@@ -157,7 +158,7 @@ def main() -> None:
     collector_thread.start()
 
     # Set up the HTTP server to expose metrics
-    MetricsRequestHandler.pull_service = PullService(spool, config.targets)
+    MetricsRequestHandler.pull_service = PullService(spool, config.targets, health)
     server = HTTPServer(("0.0.0.0", config.exporter.port), MetricsRequestHandler)  # noqa: S104
     logger.info("Exporter started, listening on port %s.", config.exporter.port)
     server.serve_forever()

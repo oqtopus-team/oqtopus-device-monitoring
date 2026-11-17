@@ -4,9 +4,17 @@ import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
-from qdash.client import QDashApiError, QDashClient, QDashConfigError
+from qdash.client import (
+    QDashApiError,
+    QDashClient,
+    QDashConfigError,
+    QDashTransportError,
+    QDashValidationError,
+)
 
 from models import (
+    CollectionFailure,
+    FailureReason,
     MetricKind,
     NormalizedRecord,
     UpstreamRequestError,
@@ -24,6 +32,17 @@ __all__ = ["QDashConfigError", "QDashGateway", "normalize_records"]
 NUMERIC_VALUE_TYPES: Final = frozenset({"float", "int"})
 
 logger = logging.getLogger(f"qdash_exporter.{__name__}")
+
+
+def _failure_of(exc: QDashApiError) -> CollectionFailure:
+    if exc.status_code is not None:
+        return CollectionFailure(FailureReason.HTTP_ERROR, exc.status_code)
+    if isinstance(exc, QDashTransportError):
+        return CollectionFailure(FailureReason.CONNECTION_ERROR, None)
+    if isinstance(exc, QDashValidationError):
+        # qdash-client validates the payload only after a non-error status
+        return CollectionFailure(FailureReason.INVALID_RESPONSE, 200)
+    return CollectionFailure(FailureReason.INTERNAL_ERROR, None)
 
 
 class QDashGateway:
@@ -88,7 +107,7 @@ class QDashGateway:
             raw = self._client.get_metrics_config()
         except QDashApiError as exc:
             msg = f"failed to fetch metric catalog: {exc}"
-            raise UpstreamRequestError(msg) from exc
+            raise UpstreamRequestError(msg, failure=_failure_of(exc)) from exc
 
         if not isinstance(raw, dict):
             raw = {}
@@ -114,7 +133,7 @@ class QDashGateway:
             response = self._client.list_chips()
         except QDashApiError as exc:
             msg = f"failed to discover chips: {exc}"
-            raise UpstreamRequestError(msg) from exc
+            raise UpstreamRequestError(msg, failure=_failure_of(exc)) from exc
 
         chips = response.chips
         if mode == "active":
@@ -148,7 +167,7 @@ class QDashGateway:
             )
         except QDashApiError as exc:
             msg = f"failed to fetch timeseries for {chip_id!r}/{metric!r}: {exc}"
-            raise UpstreamRequestError(msg) from exc
+            raise UpstreamRequestError(msg, failure=_failure_of(exc)) from exc
 
         # Flatten the nested response into a list of dicts
         records: list[dict[str, Any]] = []
@@ -160,7 +179,79 @@ class QDashGateway:
         return records
 
 
-def normalize_records(  # noqa: C901
+def _parse_calibrated_at_ms(raw: dict[str, Any]) -> int | None:
+    calibrated_at_raw = raw.get("calibrated_at")
+    if not isinstance(calibrated_at_raw, str):
+        logger.debug("Skipping record with missing/invalid calibrated_at: %r", raw)
+        return None
+    try:
+        calibrated_at = datetime.fromisoformat(calibrated_at_raw)
+    except ValueError:
+        logger.debug("Skipping record with unparseable calibrated_at: %r", raw)
+        return None
+    if calibrated_at.tzinfo is None:
+        calibrated_at = calibrated_at.replace(tzinfo=UTC)
+    return to_epoch_ms(calibrated_at)
+
+
+def _normalize_one(
+    raw: dict[str, Any], kind: MetricKind, from_ms: int, to_ms: int
+) -> NormalizedRecord | None:
+    timestamp_ms = _parse_calibrated_at_ms(raw)
+    if timestamp_ms is None:
+        return None
+
+    if not from_ms <= timestamp_ms < to_ms:
+        logger.debug(
+            "Skipping record with timestamp outside the request window: %r", raw
+        )
+        return None
+
+    value_raw = raw.get("value")
+    if not is_finite_number(value_raw):
+        logger.debug(
+            "Skipping record with a null/non-numeric/NaN/Infinity value: %r", raw
+        )
+        return None
+
+    value_type = raw.get("value_type")
+    if value_type is not None and value_type not in NUMERIC_VALUE_TYPES:
+        logger.debug(
+            "Skipping record with a non-numeric-compatible value_type %r: %r",
+            value_type,
+            raw,
+        )
+        return None
+
+    qid_role = raw.get("qid_role")
+    if not isinstance(qid_role, str) or not qid_role:
+        logger.debug("Skipping record with a missing or empty qid_role: %r", raw)
+        return None
+
+    unit_raw = raw.get("unit")
+    unit = str(unit_raw) if unit_raw is not None else ""
+
+    error: float | None = None
+    if kind == MetricKind.QUBIT and "error" in raw and raw["error"] is not None:
+        error_raw = raw["error"]
+        if is_finite_number(error_raw):
+            error = float(error_raw)
+        else:
+            logger.debug(
+                "Discarding non-numeric error value, keeping base record: %r", raw
+            )
+
+    return NormalizedRecord(
+        timestamp_ms=timestamp_ms,
+        value=float(value_raw),  # type: ignore[arg-type]
+        unit=unit,
+        qubit_id=qid_role if kind == MetricKind.QUBIT else None,
+        coupling_id=qid_role if kind == MetricKind.COUPLING else None,
+        error=error,
+    )
+
+
+def normalize_records(
     raw_records: list[dict[str, Any]],
     kind: MetricKind,
     window: Window,
@@ -182,75 +273,11 @@ def normalize_records(  # noqa: C901
     skipped = 0
 
     for raw in raw_records:
-        calibrated_at_raw = raw.get("calibrated_at")
-        if not isinstance(calibrated_at_raw, str):
-            logger.debug("Skipping record with missing/invalid calibrated_at: %r", raw)
+        record = _normalize_one(raw, kind, from_ms, to_ms)
+        if record is None:
             skipped += 1
-            continue
-        try:
-            calibrated_at = datetime.fromisoformat(calibrated_at_raw)
-        except ValueError:
-            logger.debug("Skipping record with unparseable calibrated_at: %r", raw)
-            skipped += 1
-            continue
-        if calibrated_at.tzinfo is None:
-            calibrated_at = calibrated_at.replace(tzinfo=UTC)
-        timestamp_ms = to_epoch_ms(calibrated_at)
-
-        if not from_ms <= timestamp_ms < to_ms:
-            logger.debug(
-                "Skipping record with timestamp outside the request window: %r", raw
-            )
-            skipped += 1
-            continue
-
-        value_raw = raw.get("value")
-        if not is_finite_number(value_raw):
-            logger.debug(
-                "Skipping record with a null/non-numeric/NaN/Infinity value: %r", raw
-            )
-            skipped += 1
-            continue
-
-        value_type = raw.get("value_type")
-        if value_type is not None and value_type not in NUMERIC_VALUE_TYPES:
-            logger.debug(
-                "Skipping record with a non-numeric-compatible value_type %r: %r",
-                value_type,
-                raw,
-            )
-            skipped += 1
-            continue
-
-        qid_role = raw.get("qid_role")
-        if not isinstance(qid_role, str) or not qid_role:
-            logger.debug("Skipping record with a missing or empty qid_role: %r", raw)
-            skipped += 1
-            continue
-
-        unit_raw = raw.get("unit")
-        unit = str(unit_raw) if unit_raw is not None else ""
-
-        error: float | None = None
-        if kind == MetricKind.QUBIT and "error" in raw and raw["error"] is not None:
-            error_raw = raw["error"]
-            if is_finite_number(error_raw):
-                error = float(error_raw)
-            else:
-                logger.debug(
-                    "Discarding non-numeric error value, keeping base record: %r", raw
-                )
-
-        records.append(
-            NormalizedRecord(
-                timestamp_ms=timestamp_ms,
-                value=float(value_raw),  # type: ignore[arg-type]
-                unit=unit,
-                qubit_id=qid_role if kind == MetricKind.QUBIT else None,
-                coupling_id=qid_role if kind == MetricKind.COUPLING else None,
-                error=error,
-            )
-        )
+        else:
+            records.append(record)
     if skipped:
         # Partial skips (e.g. null values for some qubits) are expected; log at INFO.
         logger.info(

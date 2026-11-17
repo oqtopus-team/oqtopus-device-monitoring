@@ -6,11 +6,19 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from qdash.client import QDashApiError, QDashConfigError
+from qdash.client import (
+    QDashApiError,
+    QDashAuthError,
+    QDashConfigError,
+    QDashTransportError,
+    QDashValidationError,
+)
 
 import qdash_api
 from config import QDashClientConfig
 from models import (
+    CollectionFailure,
+    FailureReason,
     MetricKind,
     UpstreamRequestError,
     format_utc,
@@ -30,6 +38,42 @@ def _timeseries_point(mocker: MockerFixture, dumped: dict[str, Any]) -> Any:
     point = mocker.MagicMock()
     point.model_dump.return_value = dumped
     return point
+
+
+class TestFailureOf:
+    """Test suite for _failure_of function."""
+
+    @pytest.mark.parametrize(
+        ("exc", "expected"),
+        [
+            (
+                QDashAuthError("no credentials", status_code=401),
+                CollectionFailure(FailureReason.HTTP_ERROR, 401),
+            ),
+            (
+                QDashTransportError("unavailable", status_code=503),
+                CollectionFailure(FailureReason.HTTP_ERROR, 503),
+            ),
+            (
+                QDashTransportError("timeout"),
+                CollectionFailure(FailureReason.CONNECTION_ERROR, None),
+            ),
+            (
+                QDashValidationError("bad payload"),
+                CollectionFailure(FailureReason.INVALID_RESPONSE, 200),
+            ),
+            (
+                QDashApiError("unknown"),
+                CollectionFailure(FailureReason.INTERNAL_ERROR, None),
+            ),
+        ],
+    )
+    def test_failure_of_maps_exception_to_reason_and_status(
+        self, exc: QDashApiError, expected: CollectionFailure
+    ) -> None:
+        result = qdash_api._failure_of(exc)
+
+        assert result == expected
 
 
 class TestFromConfig:
@@ -181,8 +225,12 @@ class TestDiscoverChipIds:
         client = mocker.MagicMock()
         client.list_chips.side_effect = QDashApiError("boom")
 
-        with pytest.raises(UpstreamRequestError):
+        with pytest.raises(UpstreamRequestError) as exc_info:
             _gateway(client).discover_chip_ids("active")
+
+        assert exc_info.value.failure == CollectionFailure(
+            FailureReason.INTERNAL_ERROR, None
+        )
 
 
 class TestFetchTimeseriesRecords:
@@ -233,8 +281,12 @@ class TestFetchTimeseriesRecords:
         client = mocker.MagicMock()
         client.get_task_results_timeseries.side_effect = QDashApiError("boom")
 
-        with pytest.raises(UpstreamRequestError):
+        with pytest.raises(UpstreamRequestError) as exc_info:
             _gateway(client).fetch_timeseries_records("c1", "t1", DEFAULT_WINDOW)
+
+        assert exc_info.value.failure == CollectionFailure(
+            FailureReason.INTERNAL_ERROR, None
+        )
 
 
 class TestNormalizeRecords:

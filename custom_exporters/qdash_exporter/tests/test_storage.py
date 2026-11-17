@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -242,3 +244,47 @@ class TestWindowStateStore:
             state_store.save_entry("chip_001", "t1", DEFAULT_WINDOW, 1, FIXED_NOW)
 
         assert state_store.get_empty_count("chip_001", "t1") == 2
+
+    def test_combinations_for_metrics_returns_only_given_metrics(
+        self, state_store: WindowStateStore
+    ) -> None:
+        state_store.load()
+        for metric in ("t1", "foo_t1", "t2_echo"):
+            state_store.save_entry("chip_001", metric, DEFAULT_WINDOW, 0, FIXED_NOW)
+
+        combinations = state_store.combinations_for_metrics(["t1"])
+
+        assert combinations == [("chip_001", "t1")]
+
+    def test_update_empty_counts_keeps_window_and_skips_missing_entry(
+        self, app_config: AppConfig, state_store: WindowStateStore
+    ) -> None:
+        state_store.load()
+        state_store.save_entry("chip_001", "t1", DEFAULT_WINDOW, 0, FIXED_NOW)
+        later = FIXED_NOW + timedelta(hours=1)
+
+        updated = state_store.update_empty_counts(
+            {("chip_001", "t1"): 1, ("chip_002", "t1"): 1}, later
+        )
+
+        assert updated == 1
+        assert json.loads(_state_file(app_config).read_text(encoding="utf-8")) == {
+            "chip_001::t1": {
+                "empty_count": 1,
+                "last_window_from": "2026-06-11T00:00:00Z",
+                "last_window_to": "2026-06-11T01:00:00Z",
+                "updated_at": "2026-06-11T02:00:00Z",
+            }
+        }
+
+    def test_update_empty_counts_rolls_back_on_persist_failure(
+        self, state_store: WindowStateStore, mocker: MockerFixture
+    ) -> None:
+        state_store.load()
+        state_store.save_entry("chip_001", "t1", DEFAULT_WINDOW, 1, FIXED_NOW)
+        mocker.patch.object(state_store, "_persist", side_effect=OSError("disk full"))
+
+        with pytest.raises(OSError, match="disk full"):
+            state_store.update_empty_counts({("chip_001", "t1"): 2}, FIXED_NOW)
+
+        assert state_store.get_empty_count("chip_001", "t1") == 1

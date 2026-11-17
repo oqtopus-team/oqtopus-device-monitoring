@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from models import (
@@ -21,9 +22,11 @@ from models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from datetime import datetime
     from pathlib import Path
+
+    from models import CollectionHealth
 
 logger = logging.getLogger(f"qdash_exporter.{__name__}")
 
@@ -363,6 +366,60 @@ class WindowStateStore:
                 self._entries[key] = previous
             raise
 
+    def combinations_for_metrics(self, metrics: Iterable[str]) -> list[tuple[str, str]]:
+        """Get the chip_id x metric combinations of the entries for the given metrics.
+
+        Args:
+            metrics: The metrics whose entries are returned.
+
+        Returns:
+            The (chip_id, metric) pairs of the entries whose metric is in metrics.
+
+        """
+        return [
+            (key.removesuffix(f"::{metric}"), metric)
+            for metric in metrics
+            for key in self._entries
+            if key.endswith(f"::{metric}")
+        ]
+
+    def update_empty_counts(
+        self, updates: Mapping[tuple[str, str], int], now: datetime
+    ) -> int:
+        """Replace empty_count and updated_at of the existing entries in one write.
+
+        Args:
+            updates: The new empty_count for each (chip_id, metric) combination.
+            now: The current timestamp to record as updated_at.
+
+        Returns:
+            The number of updated entries.
+
+        Raises:
+            OSError: If the window state file cannot be written to disk.
+
+        """
+        previous: dict[str, WindowStateEntry] = {}
+        for (chip_id, metric), empty_count in updates.items():
+            key = window_state_key(chip_id, metric)
+            entry = self._entries.get(key)
+            if entry is None:
+                continue
+            previous[key] = entry
+            self._entries[key] = replace(entry, empty_count=empty_count, updated_at=now)
+        if not previous:
+            return 0
+        try:
+            self._persist()
+        except OSError:
+            logger.exception(
+                "Failed to persist window state after updating %d entries.",
+                len(previous),
+            )
+            self._entries.update(previous)
+            raise
+        return len(previous)
+
     def _persist(self) -> None:
         """Persist the current window state to disk atomically."""
         serialized = {
@@ -385,3 +442,33 @@ class WindowStateStore:
         finally:
             os.close(dir_fd)
         logger.debug("Persisted window state with %d entries.", len(self._entries))
+
+
+class HealthStore:
+    """Hold the collection health of the latest completed cycle in memory.
+
+    The collector thread replaces the reference and the HTTP thread reads it.
+    CollectionHealth is immutable, so no lock is needed.
+    """
+
+    def __init__(self) -> None:
+        self._latest: CollectionHealth | None = None
+
+    def publish(self, health: CollectionHealth) -> None:
+        """Replace the latest collection health.
+
+        Args:
+            health: The collection health of the cycle that has just completed.
+
+        """
+        self._latest = health
+
+    def latest(self) -> CollectionHealth | None:
+        """Get the latest collection health.
+
+        Returns:
+            The collection health of the latest completed cycle, or None until
+            the first cycle completes.
+
+        """
+        return self._latest
