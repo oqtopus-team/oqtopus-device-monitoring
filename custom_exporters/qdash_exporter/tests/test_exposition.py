@@ -29,6 +29,15 @@ def _service(app_config: AppConfig, spool: SpoolBuffer) -> PullService:
     return PullService(spool, app_config.targets, HealthStore())
 
 
+def _service_at(
+    app_config: AppConfig, spool: SpoolBuffer, ticks: list[float]
+) -> PullService:
+    clock = iter(ticks)
+    return PullService(
+        spool, app_config.targets, HealthStore(), clock=lambda: next(clock)
+    )
+
+
 class TestBuildResponse:
     """Test suite for PullService.build_response method."""
 
@@ -112,13 +121,71 @@ class TestBuildResponse:
 class TestConfirmServed:
     """Test suite for PullService.confirm_served method."""
 
+    def test_confirm_served_keeps_batch_on_first_serve(
+        self, app_config: AppConfig, spool: SpoolBuffer
+    ) -> None:
+        served = spool.write_batch(make_batch(metric="t1")).name
+
+        _service_at(app_config, spool, [0.0]).confirm_served([served])
+
+        assert spool.list_pending_filenames() == [served]
+
+    def test_confirm_served_serves_batch_again_within_retention(
+        self, app_config: AppConfig, spool: SpoolBuffer
+    ) -> None:
+        served = spool.write_batch(make_batch(metric="t1")).name
+        service = _service_at(app_config, spool, [0.0, 300.0, 599.9])
+
+        for _ in range(3):
+            _body, filenames, _count = service.build_response()
+            assert filenames == [served]
+            service.confirm_served(filenames)
+
+    def test_confirm_served_deletes_batch_after_retention(
+        self, app_config: AppConfig, spool: SpoolBuffer
+    ) -> None:
+        served = spool.write_batch(make_batch(metric="t1")).name
+        service = _service_at(app_config, spool, [0.0, 600.0])
+
+        service.confirm_served([served])
+        service.confirm_served([served])
+
+        assert spool.list_pending_filenames() == []
+
+    def test_confirm_served_deletes_only_expired_batches(
+        self, app_config: AppConfig, spool: SpoolBuffer
+    ) -> None:
+        service = _service_at(app_config, spool, [0.0, 300.0, 600.0])
+        old = spool.write_batch(make_batch(metric="t1", seq=1)).name
+        service.confirm_served([old])
+        new = spool.write_batch(make_batch(metric="t1", seq=2)).name
+
+        service.confirm_served([old, new])
+        service.confirm_served([old, new])
+
+        assert spool.list_pending_filenames() == [new]
+
+    def test_confirm_served_forgets_batch_missing_from_response(
+        self, app_config: AppConfig, spool: SpoolBuffer
+    ) -> None:
+        missing = spool.write_batch(make_batch(metric="t1", seq=1)).name
+        served = spool.write_batch(make_batch(metric="t1", seq=2)).name
+        service = _service_at(app_config, spool, [0.0, 300.0])
+
+        service.confirm_served([missing])
+        service.confirm_served([served])
+
+        assert service._first_served == {served: 300.0}
+
     def test_confirm_served_deletes_only_served_files(
         self, app_config: AppConfig, spool: SpoolBuffer
     ) -> None:
         kept = spool.write_batch(make_batch(metric="t1", seq=1)).name
         served = spool.write_batch(make_batch(metric="t1", seq=2)).name
+        service = _service_at(app_config, spool, [0.0, 600.0])
 
-        _service(app_config, spool).confirm_served([served])
+        service.confirm_served([served])
+        service.confirm_served([served])
 
         remaining = spool.list_pending_filenames()
         assert remaining == [kept]

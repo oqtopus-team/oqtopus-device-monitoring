@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, ClassVar, Final
 
@@ -19,7 +20,7 @@ from models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
     from datetime import datetime
 
     from config import TargetsConfig
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 
 _SUCCESSES_METRIC: Final = "qdash_exporter_collection_chip_metrics_successes"
 _FAILURES_METRIC: Final = "qdash_exporter_collection_chip_metrics_failures"
+# Seconds a batch stays in pending/ after it is first served
+_RETENTION_SEC: Final = 600.0
 
 logger = logging.getLogger(f"qdash_exporter.{__name__}")
 
@@ -40,11 +43,18 @@ class PullService:
     """
 
     def __init__(
-        self, spool: SpoolBuffer, targets: TargetsConfig, health: HealthStore
+        self,
+        spool: SpoolBuffer,
+        targets: TargetsConfig,
+        health: HealthStore,
+        *,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._spool = spool
         self._targets = targets
         self._health = health
+        self._clock = clock
+        self._first_served: dict[str, float] = {}
 
     def build_response(self) -> tuple[bytes, list[str], int]:
         """Construct a Prometheus exposition response from pending batches.
@@ -91,13 +101,25 @@ class PullService:
         return body, [filename for filename, _ in loaded], len(families)
 
     def confirm_served(self, filenames: list[str]) -> None:
-        """Delete served batches (delegates to spool.delete_pending).
+        """Record the first serve of each batch and delete the expired ones.
 
         Args:
-            filenames: A list of filenames to delete from the spool.
+            filenames: The filenames included in the response just written.
 
         """
-        self._spool.delete_pending(filenames)
+        now = self._clock()
+        retained: dict[str, float] = {}
+        expired: list[str] = []
+        for filename in filenames:
+            first_served = self._first_served.get(filename, now)
+            elapsed = now - first_served
+            if elapsed >= _RETENTION_SEC:
+                expired.append(filename)
+            else:
+                retained[filename] = first_served
+        # Rebuilt each time, so records of deleted or unserved batches are dropped
+        self._first_served = retained
+        self._spool.delete_pending(expired)
 
     def build_health_response(self) -> tuple[bytes, datetime | None]:
         """Construct the /metrics-health response from the latest collection health.
@@ -333,12 +355,12 @@ class MetricsRequestHandler(BaseHTTPRequestHandler):
     def log_request(
         self,
         code: int | str = "-",
-        size: int | str = "-",  # noqa: ARG002
+        size: int | str = "-",  # ruff: ignore[unused-method-argument]
     ) -> None:
         """Log the access line without the trailing response-size field."""
         self.log_message('"%s" %s', self.requestline, str(code))
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+    def log_message(self, format: str, *args: object) -> None:  # ruff: ignore[builtin-argument-shadowing]
         """Log an arbitrary message to the logger, including the client address."""
         detail = getattr(self, "_detail", None)
         if detail:
